@@ -15,7 +15,10 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{SCANCODE_LSHIFT, SCANCODE_RSHIFT},
+        Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+            KEYEVENTF_KEYUP, SCANCODE_LSHIFT, SCANCODE_RSHIFT, VIRTUAL_KEY,
+        },
         WindowsAndMessaging::{
             CallNextHookEx, SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
             KBDLLHOOKSTRUCT, LLKHF_UP, SMTO_ABORTIFHUNG, WH_KEYBOARD_LL,
@@ -92,6 +95,29 @@ unsafe fn send_message_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     );
 }
 
+/// Unassigned virtual key, used only to break up a bare "Alt down, Alt up" sequence.
+const MENU_MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+/// The hotkey press is swallowed by the hook, so when Alt is released first the focused
+/// window sees a lone Alt tap and activates its menu. Injecting a no-op key while Alt is
+/// still down prevents that.
+///
+/// Must not be called while `KEYBOARD_STATE` is locked: the injected key re-enters the hook.
+unsafe fn send_menu_mask_key() {
+    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: MENU_MASK_KEY,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     let kbd_data: &KBDLLHOOKSTRUCT = &*(l_param.0 as *const _);
     debug!("keyboard {kbd_data:?}");
@@ -153,6 +179,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
     }
     drop(keyboard_state);
 
+    let is_done = !send_done_hotkeys.is_empty();
     for id in send_done_hotkeys {
         if id == SWITCH_APPS_HOTKEY_ID {
             send_message_timeout(WINDOW, WM_USER_SWITCH_APPS_DONE, WPARAM(0), LPARAM(0));
@@ -162,7 +189,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
         }
     }
 
+    if is_done {
+        // Alt-up has not been delivered yet; mask it for the newly focused window.
+        send_menu_mask_key();
+    }
+
     if let Some((id, reverse, is_cancel)) = send_action_message {
+        // Mask Alt for the window that is focused before switching.
+        send_menu_mask_key();
         if id == SWITCH_APPS_HOTKEY_ID {
             if is_cancel {
                 send_message_timeout(WINDOW, WM_USER_SWITCH_APPS_CANCEL, WPARAM(0), LPARAM(0));
